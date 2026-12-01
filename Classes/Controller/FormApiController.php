@@ -289,7 +289,16 @@ class FormApiController extends ActionController
         }
 
         // STEP 7:
-        // The form is valid, so we can now execute the form actions
+        // The form is valid, so we can now execute the form actions.
+        //
+        // Actions run in node order: FlowQuery->find(...) below returns the
+        // action nodes in document/tree order, i.e. the order the editor arranged
+        // them under the form's `actions` collection. Fail-fast: the first action
+        // that fails stops the loop (break) so no later action runs — e.g. the
+        // confirmation e-mail is never sent for a submission whose (earlier)
+        // backoffice action failed. The failure is reported to the frontend via
+        // $data['errors'] (HTTP 200), which it already renders as an error and
+        // treats as "not successful".
         // TODO: This code needs to be refactored including all helper methods
         $data = [];
         $errors = [];
@@ -343,6 +352,8 @@ class FormApiController extends ActionController
                 } catch (\Throwable $e) {
                     $this->formApiLogger->error('DatabaseStorage action failed. ' . $e->getMessage(), ['id' => $submitId]);
                     $errors[] = ['action' => 'DatabaseStorage'];
+                    // Fail-fast: stop processing further actions.
+                    break;
                 }
             }
 
@@ -396,6 +407,8 @@ class FormApiController extends ActionController
                 } catch (\Throwable $e) {
                     $this->formApiLogger->error('Email could not be sent. ' . $e->getMessage(), ['id' => $submitId]);
                     $errors[] = ['action' => 'Email'];
+                    // Fail-fast: stop processing further actions.
+                    break;
                 }
             }
 
@@ -454,6 +467,8 @@ class FormApiController extends ActionController
                 } catch (\Throwable $e) {
                     $this->formApiLogger->error("Form action $nodeTypeName failed. " . $e->getMessage(), ['id' => $submitId]);
                     $errors[] = ['action' => $nodeTypeName];
+                    // Fail-fast: stop processing further actions.
+                    break;
                 }
             }
         }
@@ -466,17 +481,27 @@ class FormApiController extends ActionController
         // form actually embeds server-computed data into the document (e.g. a
         // timeslot field whose availability changes on submission). This is
         // server-authoritative so a generic form cannot be abused to bust the
-        // Next.js cache.
-        foreach (array_keys(array_filter($this->documentRevalidatingFieldTypes)) as $fieldType) {
-            if (count((new FlowQuery([$formNode]))->find('[instanceof ' . $fieldType . ']')->get()) > 0) {
-                $data['revalidateDocument'] = true;
-                break;
+        // Next.js cache. Skipped on failure: an aborted submission did not
+        // reliably change any server-computed document data.
+        if ($errors === []) {
+            foreach (array_keys(array_filter($this->documentRevalidatingFieldTypes)) as $fieldType) {
+                if (count((new FlowQuery([$formNode]))->find('[instanceof ' . $fieldType . ']')->get()) > 0) {
+                    $data['revalidateDocument'] = true;
+                    break;
+                }
             }
         }
 
         $this->view->assign('value', ['data' => $data]);
 
-        $this->formApiLogger->info('Form submission successfully executed.', ['id' => $submitId]);
+        if ($errors === []) {
+            $this->formApiLogger->info('Form submission successfully executed.', ['id' => $submitId]);
+        } else {
+            $this->formApiLogger->error(
+                'Form submission aborted: an action failed. Subsequent actions were skipped.',
+                ['id' => $submitId, 'failedAction' => $errors[array_key_last($errors)]['action'] ?? null]
+            );
+        }
     }
 
     /**
